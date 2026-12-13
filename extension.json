@@ -127,6 +127,8 @@
 	},
 	"Hooks": {
 		"BeforeCreateEchoEvent": "CommentsHooks::onBeforeCreateEchoEvent",
+		"OutputPageParserOutput": "DisplayComments::onOutputPageParserOutput",
+		"OutputPageBeforeHTML": "DisplayComments::onOutputPageBeforeHTML",
 		"ParserFirstCallInit": "CommentsHooks::onParserFirstCallInit",
 		"LoadExtensionSchemaUpdates": "CommentsHooks::onLoadExtensionSchemaUpdates",
 		"MagicWordwgVariableIDs": "NumberOfComments::onMagicWordwgVariableIDs",

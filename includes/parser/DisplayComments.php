@@ -2,30 +2,14 @@
 
 class DisplayComments {
 
-	/**
-	 * Callback function for onParserFirstCallInit(),
-	 * displays comments.
-	 *
-	 * @param string $input
-	 * @param array $args
-	 * @param Parser $parser
-	 * @return string HTML
-	 */
-	public static function getParserHandler( $input, $args, $parser ) {
-		// Prevent recursion only while rendering this tag
-		$previousHook = $parser->setHook( 'comments', [ __CLASS__, 'nonDisplayComments' ] );
-		try {
-			return self::renderComments( $input, $args, $parser );
-		} finally {
-			$parser->setHook( 'comments', $previousHook );
-		}
-	}
+	private const DATA_KEY = 'ext.comments.tags';
 
-	private static function renderComments( $input, $args, $parser ) {
+	/** Cache only tag options and a marker, never viewer HTML or a pre-save page ID */
+	public static function getParserHandler( $input, $args, $parser ) {
 		global $wgCommentsSortDescending;
 
 		$po = $parser->getOutput();
-		//! $po->updateCacheExpiry( 0 );
+		$input = $input ?? '';
 
 		// Add required CSS & JS via ResourceLoader
 		$po->addModuleStyles( 'ext.comments.css' );
@@ -58,15 +42,39 @@ class DisplayComments {
 			$voting = $args['voting'];
 		}
 
-		$title = $parser->getTitle();
-		// Create a new context to execute the CommentsPage
-		$context = new RequestContext;
-		$context->setTitle( $title );
-		$context->setRequest( new FauxRequest() );
-		$context->setUser( $parser->getUser() );
-		$context->setLanguage( $parser->getTargetLanguage() );
+		$options = [ $allow, $voting ];
+		$marker = '<div class="mw-comments-' . sha1( serialize( $options ) ) . '"></div>';
+		$tags = $po->getExtensionData( self::DATA_KEY ) ?? [];
+		$tags[$marker] = $options;
+		$po->setExtensionData( self::DATA_KEY, $tags );
+		return $marker;
+	}
 
-		$commentsPage = new CommentsPage( $title->getArticleID(), $context );
+	/** Carry tag options from cached ParserOutput to this request */
+	public static function onOutputPageParserOutput( $out, $po ) {
+		$tags = $po->getExtensionData( self::DATA_KEY );
+		if ( $tags ) {
+			$out->setProperty( self::DATA_KEY, $tags + ( $out->getProperty( self::DATA_KEY ) ?? [] ) );
+		}
+	}
+
+	/** Replace only markers registered by the parser, in a single pass */
+	public static function onOutputPageBeforeHTML( $out, &$text ) {
+		$replacements = [];
+		foreach ( $out->getProperty( self::DATA_KEY ) ?? [] as $marker => [ $allow, $voting ] ) {
+			if ( strpos( $text, $marker ) !== false ) {
+				$replacements[$marker] = self::renderComments( $out, $allow, $voting );
+			}
+		}
+		if ( $replacements ) {
+			$text = strtr( $text, $replacements );
+		}
+	}
+
+	private static function renderComments( $out, $allow, $voting ) {
+		global $wgCommentsSortDescending;
+
+		$commentsPage = new CommentsPage( $out->getTitle()->getArticleID(), $out->getContext() );
 		$commentsPage->allow = $allow;
 		$commentsPage->setVoting( $voting );
 
@@ -97,27 +105,6 @@ class DisplayComments {
 		}
 
 		$output .= '</div>'; // div.comments-body
-
-		return $output;
-	}
-
-	public static function nonDisplayComments( $input, $args, $parser ) {
-		$attr = [];
-
-		foreach ( $args as $name => $value ) {
-			$attr[] = htmlspecialchars( $name ) . '="' . htmlspecialchars( $value ) . '"';
-		}
-
-		$output = '&lt;comments';
-		if ( count( $attr ) > 0 ) {
-			$output .= ' ' . implode( ' ', $attr );
-		}
-
-		if ( $input !== null ) {
-			$output .= '&gt;' . htmlspecialchars( $input ) . '&lt;/comments&gt;';
-		} else {
-			$output .= ' /&gt;';
-		}
 
 		return $output;
 	}

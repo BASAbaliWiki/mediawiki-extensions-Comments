@@ -172,34 +172,19 @@ class CommentsPage extends ContextSource {
 		// Defaults (for non-social wikis)
 		$tables = [
 			'Comments',
-			'vote1' => 'Comments_Vote',
 			'vote2' => 'Comments_Vote',
 		];
 		$fields = [
 			'Comment_IP', 'Comment_Text', 'Comment_actor',
 			'Comment_Date', 'Comment_Date AS timestamp',
 			'CommentID', 'Comment_Parent_ID',
-			// @todo FIXME: this and the stats_total_points are buggy on PostgreSQL
-			// Skizzerz says that the whole query is bugged in general but MySQL "helpfully"
-			// ignores the bugginess and returns potentially incorrect results
-			// I just lazily slapped current_vote (and stats_total_points in the "if SP is installed" loop)
-			// to the GROUP BY condition to try to remedy this. --ashley, 17 January 2020
-			'vote1.Comment_Vote_Score AS current_vote',
 			'SUM(vote2.Comment_Vote_Score) AS comment_score'
 		];
 		$joinConds = [
-			// For current user's vote
-			'vote1' => [
-				'LEFT JOIN',
-				[
-					'vote1.Comment_Vote_ID = CommentID',
-					'vote1.Comment_Vote_actor' => $this->getUser()->getActorId()
-				]
-			],
 			// For total vote count
 			'vote2' => [ 'LEFT JOIN', 'vote2.Comment_Vote_ID = CommentID' ]
 		];
-		$params = [ 'GROUP BY' => 'CommentID, current_vote' ];
+		$params = [ 'GROUP BY' => 'CommentID' ];
 
 		// If SocialProfile is installed, query the user_stats table too.
 		if (
@@ -245,7 +230,6 @@ class CommentsPage extends ContextSource {
 					'Comment_Parent_ID' => $row->Comment_Parent_ID,
 					'thread' => $thread,
 					'timestamp' => wfTimestamp( TS_UNIX, $row->timestamp ),
-					'current_vote' => ( isset( $row->current_vote ) ? $row->current_vote : false ),
 					'total_vote' => ( isset( $row->comment_score ) ? $row->comment_score : 0 ),
 				];
 				$commentsRetrievedData[] = $data;
@@ -257,7 +241,24 @@ class CommentsPage extends ContextSource {
 			$commentsRetrievedData = json_decode( $cachedData, true );
 		}
 
+		// Votes belong to the viewer and must stay out of the page-wide cache
+		$votes = [];
+		if ( $commentsRetrievedData && $this->getUser()->isLoggedIn() ) {
+			$rows = $dbr->select(
+				'Comments_Vote',
+				[ 'Comment_Vote_ID', 'Comment_Vote_Score' ],
+				[
+					'Comment_Vote_actor' => $this->getUser()->getActorId(),
+					'Comment_Vote_ID' => array_column( $commentsRetrievedData, 'CommentID' )
+				],
+				__METHOD__
+			);
+			foreach ( $rows as $row ) {
+				$votes[$row->Comment_Vote_ID] = $row->Comment_Vote_Score;
+			}
+		}
 		foreach ( $commentsRetrievedData as $cd ) {
+			$cd['current_vote'] = $votes[$cd['CommentID']] ?? false;
 			$comments[] = new Comment( $this, $this->getContext(), $cd );
 		}
 
@@ -582,6 +583,10 @@ class CommentsPage extends ContextSource {
 		//$this->getOutput()->enableClientCache(false);
 
 		// 'comment' user right is required to add new comments
+		if ( $this->getUser()->isAnon() && !$this->getUser()->isAllowed( 'comment' ) ) {
+			// Sorting, pagination and live refresh still need these fields
+			return $output . $this->getReaderFields() . '</form>';
+		}
 		if ( !$this->getUser()->isAllowed( 'comment' ) ) {
 			$output .= wfMessage( 'comments-not-allowed' )->parse();
 		} else {
@@ -612,15 +617,19 @@ class CommentsPage extends ContextSource {
 				$output .= '</div>' . "\n";
 			}
 			$output .= '<input type="hidden" name="action" value="purge" />' . "\n";
-			$output .= '<input type="hidden" name="pageId" value="' . $this->id . '" />' . "\n";
 			$output .= '<input type="hidden" name="commentid" />' . "\n";
-			$output .= '<input type="hidden" name="lastCommentId" value="' . $this->getLatestCommentID() . '" />' . "\n";
 			$output .= '<input type="hidden" name="commentParentId" />' . "\n";
-			$output .= '<input type="hidden" name="' . $this->pageQuery . '" value="' . $this->getCurrentPagerPage() . '" />' . "\n";
+			$output .= $this->getReaderFields();
 			$output .= Html::hidden( 'token', $this->getUser()->getEditToken() );
 		}
 		$output .= '</form>' . "\n";
 		return $output;
+	}
+
+	private function getReaderFields() {
+		return Html::hidden( 'pageId', $this->id ) .
+			Html::hidden( 'lastCommentId', $this->getLatestCommentID() ) .
+			Html::hidden( $this->pageQuery, $this->getCurrentPagerPage() );
 	}
 
 	/**

@@ -256,8 +256,6 @@ class Comment extends ContextSource {
 	 * @return string
 	 */
 	function getText() {
-		$parser = MediaWikiServices::getInstance()->getParser();
-
 		$commentText = trim( str_replace( '&quot;', "'", $this->text ) );
 		$comment_text_parts = explode( "\n", $commentText );
 		$comment_text_fix = '';
@@ -265,11 +263,8 @@ class Comment extends ContextSource {
 			$comment_text_fix .= ( ( $comment_text_fix ) ? "\n" : '' ) . trim( $part );
 		}
 
-		if ( $this->getTitle()->getArticleID() > 0 ) {
-			$commentText = $parser->recursiveTagParse( $comment_text_fix );
-		} else {
-			$commentText = $this->getOutput()->parseAsContent( $comment_text_fix );
-		}
+		// Cached articles have no active parser frame for recursiveTagParse
+		$commentText = $this->getOutput()->parseAsContent( $comment_text_fix );
 
 		// really bad hack because we want to parse=firstline, but don't want wrapping <p> tags
 		if ( substr( $commentText, 0, 3 ) == '<p>' ) {
