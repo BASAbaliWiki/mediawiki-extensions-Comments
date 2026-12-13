@@ -638,10 +638,14 @@ class CommentsPage extends ContextSource {
 	function clearCommentListCache() {
 		wfDebug( "Clearing comments for page {$this->id} from cache\n" );
 
-		// wipe cache for the given page when new comment has been posted
-		$cache = \MediaWiki\MediaWikiServices::getInstance()->getMainWANObjectCache();
-		$key = $cache->makeKey( 'comments-wikipage', $this->id );
-		$cache->delete( $key );
+		// Invalidate before post-commit consumers reparse the page
+		$pageId = $this->id;
+		wfGetDB( DB_MASTER )->onTransactionCommitOrIdle( static function () use ( $pageId ) {
+			$cache = \MediaWiki\MediaWikiServices::getInstance()->getMainWANObjectCache();
+			$cache->delete( $cache->makeKey( 'comments-wikipage', $pageId ) );
+			$cache->delete( $cache->makeKey( 'comments', 'numberofcommentspage', $pageId ) );
+			$cache->delete( $cache->makeKey( 'comments', 'magic-word' ) );
+		}, __METHOD__ );
 
 		if ( is_object( $this->title ) ) {
 			$this->title->invalidateCache();

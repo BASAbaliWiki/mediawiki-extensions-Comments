@@ -366,11 +366,9 @@ class Comment extends ContextSource {
 		$page = new CommentsPage( $page->id, $context );
 		$comment = new Comment( $page, $context, $data );
 
-		if ( ExtensionRegistry::getInstance()->isLoaded( 'Echo' ) ) {
-			global $wgEchoMentionOnChanges;
-			if ( !$wgEchoMentionOnChanges ) {
-				return null;
-			}
+		// Disabling mentions must not suppress the Comment::add hook
+		global $wgEchoMentionOnChanges;
+		if ( ExtensionRegistry::getInstance()->isLoaded( 'Echo' ) && $wgEchoMentionOnChanges ) {
 			// Modified copypasta of EchoDiscussionParser#generateEventsForRevision with less Revision-ism!
 			// (Awful pun is awful, sorry about that.)
 			// EchoDiscussionParser#getChangeInterpretationForRevision is *way*, way too Revision-ist for
