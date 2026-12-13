@@ -1,0 +1,301 @@
+diff --git a/extension.json b/extension.json
+index 0e709fc..e022606 100644
+--- a/extension.json
++++ b/extension.json
+@@ -127,6 +127,8 @@
+ 	},
+ 	"Hooks": {
+ 		"BeforeCreateEchoEvent": "CommentsHooks::onBeforeCreateEchoEvent",
++		"OutputPageParserOutput": "DisplayComments::onOutputPageParserOutput",
++		"OutputPageBeforeHTML": "DisplayComments::onOutputPageBeforeHTML",
+ 		"ParserFirstCallInit": "CommentsHooks::onParserFirstCallInit",
+ 		"LoadExtensionSchemaUpdates": "CommentsHooks::onLoadExtensionSchemaUpdates",
+ 		"MagicWordwgVariableIDs": "NumberOfComments::onMagicWordwgVariableIDs",
+diff --git a/includes/Comment.php b/includes/Comment.php
+index 7aafcbf..06fecb2 100644
+--- a/includes/Comment.php
++++ b/includes/Comment.php
+@@ -256,8 +256,6 @@ class Comment extends ContextSource {
+ 	 * @return string
+ 	 */
+ 	function getText() {
+-		$parser = MediaWikiServices::getInstance()->getParser();
+-
+ 		$commentText = trim( str_replace( '&quot;', "'", $this->text ) );
+ 		$comment_text_parts = explode( "\n", $commentText );
+ 		$comment_text_fix = '';
+@@ -265,11 +263,8 @@ class Comment extends ContextSource {
+ 			$comment_text_fix .= ( ( $comment_text_fix ) ? "\n" : '' ) . trim( $part );
+ 		}
+ 
+-		if ( $this->getTitle()->getArticleID() > 0 ) {
+-			$commentText = $parser->recursiveTagParse( $comment_text_fix );
+-		} else {
+-			$commentText = $this->getOutput()->parseAsContent( $comment_text_fix );
+-		}
++		// Cached articles have no active parser frame for recursiveTagParse
++		$commentText = $this->getOutput()->parseAsContent( $comment_text_fix );
+ 
+ 		// really bad hack because we want to parse=firstline, but don't want wrapping <p> tags
+ 		if ( substr( $commentText, 0, 3 ) == '<p>' ) {
+diff --git a/includes/CommentsPage.php b/includes/CommentsPage.php
+index b6d4739..900ceb1 100644
+--- a/includes/CommentsPage.php
++++ b/includes/CommentsPage.php
+@@ -172,34 +172,19 @@ class CommentsPage extends ContextSource {
+ 		// Defaults (for non-social wikis)
+ 		$tables = [
+ 			'Comments',
+-			'vote1' => 'Comments_Vote',
+ 			'vote2' => 'Comments_Vote',
+ 		];
+ 		$fields = [
+ 			'Comment_IP', 'Comment_Text', 'Comment_actor',
+ 			'Comment_Date', 'Comment_Date AS timestamp',
+ 			'CommentID', 'Comment_Parent_ID',
+-			// @todo FIXME: this and the stats_total_points are buggy on PostgreSQL
+-			// Skizzerz says that the whole query is bugged in general but MySQL "helpfully"
+-			// ignores the bugginess and returns potentially incorrect results
+-			// I just lazily slapped current_vote (and stats_total_points in the "if SP is installed" loop)
+-			// to the GROUP BY condition to try to remedy this. --ashley, 17 January 2020
+-			'vote1.Comment_Vote_Score AS current_vote',
+ 			'SUM(vote2.Comment_Vote_Score) AS comment_score'
+ 		];
+ 		$joinConds = [
+-			// For current user's vote
+-			'vote1' => [
+-				'LEFT JOIN',
+-				[
+-					'vote1.Comment_Vote_ID = CommentID',
+-					'vote1.Comment_Vote_actor' => $this->getUser()->getActorId()
+-				]
+-			],
+ 			// For total vote count
+ 			'vote2' => [ 'LEFT JOIN', 'vote2.Comment_Vote_ID = CommentID' ]
+ 		];
+-		$params = [ 'GROUP BY' => 'CommentID, current_vote' ];
++		$params = [ 'GROUP BY' => 'CommentID' ];
+ 
+ 		// If SocialProfile is installed, query the user_stats table too.
+ 		if (
+@@ -245,7 +230,6 @@ class CommentsPage extends ContextSource {
+ 					'Comment_Parent_ID' => $row->Comment_Parent_ID,
+ 					'thread' => $thread,
+ 					'timestamp' => wfTimestamp( TS_UNIX, $row->timestamp ),
+-					'current_vote' => ( isset( $row->current_vote ) ? $row->current_vote : false ),
+ 					'total_vote' => ( isset( $row->comment_score ) ? $row->comment_score : 0 ),
+ 				];
+ 				$commentsRetrievedData[] = $data;
+@@ -257,7 +241,24 @@ class CommentsPage extends ContextSource {
+ 			$commentsRetrievedData = json_decode( $cachedData, true );
+ 		}
+ 
++		// Votes belong to the viewer and must stay out of the page-wide cache
++		$votes = [];
++		if ( $commentsRetrievedData && $this->getUser()->isLoggedIn() ) {
++			$rows = $dbr->select(
++				'Comments_Vote',
++				[ 'Comment_Vote_ID', 'Comment_Vote_Score' ],
++				[
++					'Comment_Vote_actor' => $this->getUser()->getActorId(),
++					'Comment_Vote_ID' => array_column( $commentsRetrievedData, 'CommentID' )
++				],
++				__METHOD__
++			);
++			foreach ( $rows as $row ) {
++				$votes[$row->Comment_Vote_ID] = $row->Comment_Vote_Score;
++			}
++		}
+ 		foreach ( $commentsRetrievedData as $cd ) {
++			$cd['current_vote'] = $votes[$cd['CommentID']] ?? false;
+ 			$comments[] = new Comment( $this, $this->getContext(), $cd );
+ 		}
+ 
+@@ -582,6 +583,10 @@ class CommentsPage extends ContextSource {
+ 		//$this->getOutput()->enableClientCache(false);
+ 
+ 		// 'comment' user right is required to add new comments
++		if ( $this->getUser()->isAnon() && !$this->getUser()->isAllowed( 'comment' ) ) {
++			// Sorting, pagination and live refresh still need these fields
++			return $output . $this->getReaderFields() . '</form>';
++		}
+ 		if ( !$this->getUser()->isAllowed( 'comment' ) ) {
+ 			$output .= wfMessage( 'comments-not-allowed' )->parse();
+ 		} else {
+@@ -612,17 +617,21 @@ class CommentsPage extends ContextSource {
+ 				$output .= '</div>' . "\n";
+ 			}
+ 			$output .= '<input type="hidden" name="action" value="purge" />' . "\n";
+-			$output .= '<input type="hidden" name="pageId" value="' . $this->id . '" />' . "\n";
+ 			$output .= '<input type="hidden" name="commentid" />' . "\n";
+-			$output .= '<input type="hidden" name="lastCommentId" value="' . $this->getLatestCommentID() . '" />' . "\n";
+ 			$output .= '<input type="hidden" name="commentParentId" />' . "\n";
+-			$output .= '<input type="hidden" name="' . $this->pageQuery . '" value="' . $this->getCurrentPagerPage() . '" />' . "\n";
++			$output .= $this->getReaderFields();
+ 			$output .= Html::hidden( 'token', $this->getUser()->getEditToken() );
+ 		}
+ 		$output .= '</form>' . "\n";
+ 		return $output;
+ 	}
+ 
++	private function getReaderFields() {
++		return Html::hidden( 'pageId', $this->id ) .
++			Html::hidden( 'lastCommentId', $this->getLatestCommentID() ) .
++			Html::hidden( $this->pageQuery, $this->getCurrentPagerPage() );
++	}
++
+ 	/**
+ 	 * Purge caches (parser cache and Squid cache)
+ 	 */
+diff --git a/includes/parser/DisplayComments.php b/includes/parser/DisplayComments.php
+index 630bd83..9722de8 100644
+--- a/includes/parser/DisplayComments.php
++++ b/includes/parser/DisplayComments.php
+@@ -2,23 +2,14 @@
+ 
+ class DisplayComments {
+ 
+-	/**
+-	 * Callback function for onParserFirstCallInit(),
+-	 * displays comments.
+-	 *
+-	 * @param string $input
+-	 * @param array $args
+-	 * @param Parser $parser
+-	 * @return string HTML
+-	 */
++	private const DATA_KEY = 'ext.comments.tags';
++
++	/** Cache only tag options and a marker, never viewer HTML or a pre-save page ID */
+ 	public static function getParserHandler( $input, $args, $parser ) {
+ 		global $wgCommentsSortDescending;
+ 
+ 		$po = $parser->getOutput();
+-		$po->updateCacheExpiry( 0 );
+-		// If an unclosed <comments> tag is added to a page, the extension will
+-		// go to an infinite loop...this protects against that condition.
+-		$parser->setHook( 'comments', [ __CLASS__, 'nonDisplayComments' ] );
++		$input = $input ?? '';
+ 
+ 		// Add required CSS & JS via ResourceLoader
+ 		$po->addModuleStyles( 'ext.comments.css' );
+@@ -51,15 +42,39 @@ class DisplayComments {
+ 			$voting = $args['voting'];
+ 		}
+ 
+-		$title = $parser->getTitle();
+-		// Create a new context to execute the CommentsPage
+-		$context = new RequestContext;
+-		$context->setTitle( $title );
+-		$context->setRequest( new FauxRequest() );
+-		$context->setUser( $parser->getUser() );
+-		$context->setLanguage( $parser->getTargetLanguage() );
++		$options = [ $allow, $voting ];
++		$marker = '<div class="mw-comments-' . sha1( serialize( $options ) ) . '"></div>';
++		$tags = $po->getExtensionData( self::DATA_KEY ) ?? [];
++		$tags[$marker] = $options;
++		$po->setExtensionData( self::DATA_KEY, $tags );
++		return $marker;
++	}
++
++	/** Carry tag options from cached ParserOutput to this request */
++	public static function onOutputPageParserOutput( $out, $po ) {
++		$tags = $po->getExtensionData( self::DATA_KEY );
++		if ( $tags ) {
++			$out->setProperty( self::DATA_KEY, $tags + ( $out->getProperty( self::DATA_KEY ) ?? [] ) );
++		}
++	}
++
++	/** Replace only markers registered by the parser, in a single pass */
++	public static function onOutputPageBeforeHTML( $out, &$text ) {
++		$replacements = [];
++		foreach ( $out->getProperty( self::DATA_KEY ) ?? [] as $marker => [ $allow, $voting ] ) {
++			if ( strpos( $text, $marker ) !== false ) {
++				$replacements[$marker] = self::renderComments( $out, $allow, $voting );
++			}
++		}
++		if ( $replacements ) {
++			$text = strtr( $text, $replacements );
++		}
++	}
++
++	private static function renderComments( $out, $allow, $voting ) {
++		global $wgCommentsSortDescending;
+ 
+-		$commentsPage = new CommentsPage( $title->getArticleID(), $context );
++		$commentsPage = new CommentsPage( $out->getTitle()->getArticleID(), $out->getContext() );
+ 		$commentsPage->allow = $allow;
+ 		$commentsPage->setVoting( $voting );
+ 
+@@ -93,25 +108,4 @@ class DisplayComments {
+ 
+ 		return $output;
+ 	}
+-
+-	public static function nonDisplayComments( $input, $args, $parser ) {
+-		$attr = [];
+-
+-		foreach ( $args as $name => $value ) {
+-			$attr[] = htmlspecialchars( $name ) . '="' . htmlspecialchars( $value ) . '"';
+-		}
+-
+-		$output = '&lt;comments';
+-		if ( count( $attr ) > 0 ) {
+-			$output .= ' ' . implode( ' ', $attr );
+-		}
+-
+-		if ( $input !== null ) {
+-			$output .= '&gt;' . htmlspecialchars( $input ) . '&lt;/comments&gt;';
+-		} else {
+-			$output .= ' /&gt;';
+-		}
+-
+-		return $output;
+-	}
+ }
+diff --git a/tests/phpunit/DisplayCommentsTest.php b/tests/phpunit/DisplayCommentsTest.php
+new file mode 100644
+index 0000000..fdf8cbc
+--- /dev/null
++++ b/tests/phpunit/DisplayCommentsTest.php
+@@ -0,0 +1,40 @@
++<?php
++
++use MediaWiki\MediaWikiServices;
++
++/**
++ * @covers DisplayComments
++ * @group Database
++ */
++class DisplayCommentsTest extends MediaWikiIntegrationTestCase {
++
++	public function testCachedCommentsUseViewerAndSavedPageId() {
++		$this->setGroupPermissions( '*', 'comment', false );
++		$this->setGroupPermissions( 'user', 'comment', true );
++		$title = Title::newFromText( 'Comments cache test' );
++		$parser = MediaWikiServices::getInstance()->getParser()->getFreshParser();
++		$po = $parser->parse( '<comments />', $title, ParserOptions::newFromAnon() );
++		$this->assertTrue( $po->isCacheable() );
++		$this->assertStringNotContainsString( 'commentForm', $po->getText() );
++
++		$page = $this->getExistingTestPage( $title );
++		$cached = serialize( $po );
++		$editor = self::getTestUser()->getUser();
++		foreach ( [ new User, $editor, new User ] as $viewer ) {
++			$context = new RequestContext;
++			$context->setUser( $viewer );
++			$context->setTitle( $page->getTitle() );
++			$out = $context->getOutput();
++			$out->addParserOutput( unserialize( $cached ) );
++			$html = $out->getHTML();
++			$this->assertStringContainsString( 'class="comments-body"', $html );
++			$this->assertStringContainsString( Html::hidden( 'pageId', $page->getId() ), $html );
++			if ( $viewer->isAnon() ) {
++				$this->assertStringNotContainsString( 'name="commentText"', $html );
++				$this->assertStringNotContainsString( 'name="token"', $html );
++			} else {
++				$this->assertStringContainsString( 'name="commentText"', $html );
++			}
++		}
++	}
++}
