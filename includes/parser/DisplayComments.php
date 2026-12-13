@@ -12,13 +12,20 @@ class DisplayComments {
 	 * @return string HTML
 	 */
 	public static function getParserHandler( $input, $args, $parser ) {
+		// Prevent recursion only while rendering this tag
+		$previousHook = $parser->setHook( 'comments', [ __CLASS__, 'nonDisplayComments' ] );
+		try {
+			return self::renderComments( $input, $args, $parser );
+		} finally {
+			$parser->setHook( 'comments', $previousHook );
+		}
+	}
+
+	private static function renderComments( $input, $args, $parser ) {
 		global $wgCommentsSortDescending;
 
 		$po = $parser->getOutput();
 		//! $po->updateCacheExpiry( 0 );
-		// If an unclosed <comments> tag is added to a page, the extension will
-		// go to an infinite loop...this protects against that condition.
-		$parser->setHook( 'comments', [ __CLASS__, 'nonDisplayComments' ] );
 
 		// Add required CSS & JS via ResourceLoader
 		$po->addModuleStyles( 'ext.comments.css' );
